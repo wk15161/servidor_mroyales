@@ -37,13 +37,85 @@ const CFG = {
 
 // Mapas (archivos en maps/ del cliente, sin prefijo). Edítalos a tu gusto.
 const RACE_MAPS = [
-  'world-1.json', 'world-2.json', 'world-3.json', 'world-4.json', 'world-5.json',
-  'world-6.json', 'world-7.json', 'world-8.json', 'world-smb2.json', 'world-smb3.json',
-  'world-snow.json', 'world-neon.json', 'world-yi.json', 'world-pastel.json',
-  'world-minecraft.json', 'world-virtual.json', 'world-xexyz.json',
-  'hell-1.json', 'hell-2.json', 'hell-3.json',
+  'world-1.json',
+  'world-2.json',
+  'world-3.json',
+  'world-4.json',
+  'world-5.json',
+  'world-6.json',
+  'world-7.json',
+  'world-8.json',
+  'world-smb2.json',
+  'world-smb3.json',
+  'world-snow.json',
+  'world-neon.json',
+  'world-yi.json',
+  'world-pastel.json',
+  'world-minecraft.json',
+  'world-virtual.json',
+  'world-xexyz.json',
+  'Mega_World.json',
+  'XP_World_1.json',
+  'night-1.json',
+  'world-7Rev.json',
+  'world-XP1.json',
+  'world-XP2.json',
+  'world-lost1.json',
+  'world-lost2.json',
+  'world-lost3.json',
+  'world-lost4.json',
+  'world-lost5.json',
+  'world-lost6.json',
+  'world-lost7.json',
+  'world-lost8.json',
+  'world-lost9.json',
+  'world-losta.json',
+  'world-lostb.json',
+  'world-lostc.json',
+  'world-lostd.json',
+  'world-m.json',
+  'world-ml.json',
+  'world-mleap.json',
+  'world-p.json',
+  'world-s.json',
+  'world-special2.json',
+  'world-special3.json',
+  'world-special6-v1.0.2.json',
+  'world-stiz-w1.json',
+  'world-wingy.json',
+  'world-yi[!].json',
+  'race_pastel.json',
+  'surprise.json'
 ];
-const PVP_MAPS = ['pvp-overworld1.json'];
+
+const FEATURED_RACE_MAPS = [
+  'world-snow.json',
+  'night-1.json',
+  'world-pastel.json',
+  'world-minecraft.json',
+  'world-lost1.json',
+  'world-lost2.json',
+  'world-lost3.json',
+  'world-lost4.json',
+  'world-lost5.json',
+  'world-lost6.json',
+  'world-lost7.json',
+  'world-lost8.json',
+  'world-lost9.json',
+  'world-losta.json',
+  'world-lostb.json',
+  'world-lostc.json',
+  'world-lostd.json',
+  'surprise.json'
+];
+
+const PVP_MAPS = [
+  'pvp-overworld1.json',
+  'pvp-goodgrief.json',
+  'pvp-l-0-1-2.json',
+  'pvp-l-all.json',
+  'pvp-snow.json'
+];
 
 // ───────────────────────── Utilidades ─────────────────────────
 const num = (v, def = 0, min = -1e7, max = 1e7) =>
@@ -109,7 +181,7 @@ class Room {
     const isPvp = this.mode === 'pvp';
     const msg = {
       type: 1,
-      map: pick(isPvp ? PVP_MAPS : RACE_MAPS),
+      map: pick(isPvp ? PVP_MAPS : FEATURED_RACE_MAPS),
       classic: CFG.classicMode,
       lightning: false, mirror: false, gravity: false,
     };
