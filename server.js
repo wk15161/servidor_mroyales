@@ -29,8 +29,8 @@ const CFG = {
   // Mínimo obligatorio de jugadores.
   minPlayersToStart: Math.max(2, parseInt(process.env.MIN_PLAYERS, 10) || 2),
 
-  // Espera de 15 segundos desde que entra el segundo jugador.
-  lobbyWaitMs: parseInt(process.env.LOBBY_WAIT_MS, 10) || 15000,
+  // Espera configurable desde que entra el segundo jugador.
+  lobbyWaitMs: parseInt(process.env.LOBBY_WAIT_MS, 10) || 30000,
 
   countdownMs: 10000,
   matchMaxMs: parseInt(process.env.MATCH_MAX_MS, 10) || 6 * 60 * 1000,
@@ -96,6 +96,13 @@ const RACE_MAPS = [
 ];
 
 const FEATURED_RACE_MAPS = [
+  'world-snow.json',
+  'night-1.json',
+  'world-pastel.json',
+  'world-minecraft.json'
+];
+
+const FEATURED_RACE_MAPS1 = [
   'world-snow.json',
   'night-1.json',
   'world-pastel.json',
@@ -252,7 +259,7 @@ class Room {
     }
 
     // Ya existe una cuenta regresiva.
-    // Los jugadores adicionales no reinician los 15 segundos.
+    // Los jugadores adicionales no reinician la espera.
     if (this.lobbyTimer) return;
 
     this.lobbyDeadline = Date.now() + CFG.lobbyWaitMs;
@@ -294,6 +301,13 @@ class Room {
 
     this.status = 'playing';
     this.startCount = this.members.size;
+
+    // Reiniciar el estado de cada participante al comenzar esta partida.
+    for (const m of this.members) {
+      m.dead = false;
+      m.finished = false;
+      m.place = -1;
+    }
 
     const isPvp = this.mode === 'pvp';
 
@@ -337,12 +351,13 @@ class Room {
   onPlayerState(p, s) {
     if (this.status !== 'playing' || !this.startedAt) return;
 
-    if (this.mode === 'pvp') {
-      if (s.died && !p.dead) {
-        p.dead = true;
-        this.checkEnd();
-      }
+    // La muerte se registra para todos los modos y queda guardada.
+    if (s.died && !p.dead) {
+      p.dead = true;
+      this.checkEnd();
+    }
 
+    if (this.mode === 'pvp') {
       return;
     }
 
@@ -800,8 +815,7 @@ setInterval(() => {
   let fight = 0;
 
   for (const r of rooms) {
-
-    // Solo contar jugadores que están esperando en el lobby.
+    // Totales globales: únicamente jugadores que esperan en lobbies.
     if (r.status === 'lobby') {
       if (r.mode === 'pvp') {
         fight += r.members.size;
@@ -824,26 +838,27 @@ setInterval(() => {
   for (const p of players) {
     const r = p.room;
 
-    send(p.ws, JSON.stringify({
+    let lobbySize = 0;
+    let matchPlayerCount = 0;
+
+    if (r && r.status === 'lobby') {
+      // En el lobby, mostrar cuántos jugadores están esperando en su sala.
+      lobbySize = r.members.size;
+      matchPlayerCount = r.members.size;
+    } else if (
+      r &&
+      (r.status === 'playing' || r.status === 'ending')
+    ) {
+      // En partida, mostrar solo los participantes que siguen vivos.
+      matchPlayerCount = [...r.members].filter(m => !m.dead).length;
+    }
+
+    send(p.ws, {
       ...base,
-
-      // Si está jugando, lobbySize siempre será cero.
-      lobbySize:
-        r && r.status === 'lobby'
-          ? r.members.size
-          : 0,
-
-      // Jugadores que están participando en una partida.
-      matchPlayerCount:
-        r && (
-          r.status === 'playing' ||
-          r.status === 'ending'
-        )
-          ? r.members.size
-          : 0
-    }));
+      lobbySize,
+      matchPlayerCount
+    });
   }
-
 }, 1000);
 
 // ───────────────────────── Latidos ─────────────────────────
