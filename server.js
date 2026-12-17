@@ -688,14 +688,9 @@ const handlers = {
       userId: String(p.id)
     };
 
-    if (p.room) {
-      p.room.broadcast(msg, p);
-    } else {
-      for (const other of players) {
-        if (other !== p && !other.room) {
-          send(other.ws, msg);
-        }
-      }
+    // Chat global: lo ven todos los conectados (menú, lobby y partida).
+    for (const other of players) {
+      if (other !== p) send(other.ws, msg);
     }
   },
 
