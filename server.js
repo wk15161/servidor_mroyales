@@ -1,4 +1,3 @@
-
 'use strict';
 
 /**
@@ -662,9 +661,9 @@ const handlers = {
   },
 
   // Chat.
+  // En lobby o partida: solo a su sala.
+  // En el menú principal (sin sala): a todos los que también están sin sala.
   10(p, m) {
-    if (!p.room) return;
-
     const now = Date.now();
 
     if (now - p.lastChat < 700) return;
@@ -675,13 +674,29 @@ const handlers = {
 
     if (!text) return;
 
-    p.room.broadcast({
+    // En sala se usa el nick registrado al unirse; en el menú, el que
+    // manda el cliente en el propio mensaje.
+    const nick = p.room
+      ? p.nickname
+      : (cleanText(m.name, 21) || p.nickname);
+
+    const msg = {
       type: 10,
-      name: p.nickname + ': ',
+      name: nick + ': ',
       text,
       color: cleanColor(m.color),
       userId: String(p.id)
-    }, p);
+    };
+
+    if (p.room) {
+      p.room.broadcast(msg, p);
+    } else {
+      for (const other of players) {
+        if (other !== p && !other.room) {
+          send(other.ws, msg);
+        }
+      }
+    }
   },
 
   // Lista de mapas.
