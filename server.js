@@ -107,13 +107,6 @@ const CFG = {
   bandwidthLogMs: parseInt(process.env.BW_LOG_MS, 10) || 5 * 60 * 1000,
 
   // ── Mapas externos (PHP) ──
-  // ── API de cuentas (PHP en mroyales) ──
-  // API_KEY debe ser igual a 'api_key' en configLogin.php del hosting.
-  api: {
-    baseUrl: (process.env.API_BASE_URL || 'https://mroyales.kesug.com/logic/api').replace(/\/+$/, ''),
-    key: process.env.API_KEY || 'idiotañ',
-    flushMs: parseInt(process.env.STATS_FLUSH_MS, 10) || 30000,
-  },
   maps: {
     baseUrl: (process.env.MAPS_BASE_URL || 'https://mroyales.kesug.com/logic/').replace(/\/+$/, ''),
     // Clave opcional; se envía como ?key=... para que solo tu servidor use los PHP.
@@ -259,13 +252,12 @@ function resolverCookieAES(html) {
 }
 
 // Una petición con su propio timeout. Devuelve { ok, status, text }.
-async function pedir(url, extra = {}, redirect = 'follow', init = {}) {
+async function pedir(url, extra = {}, redirect = 'follow') {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), CFG.maps.timeoutMs);
 
   try {
     const res = await fetch(url, {
-      ...init,
       signal: ctrl.signal,
       redirect,
       headers: {
@@ -283,13 +275,13 @@ async function pedir(url, extra = {}, redirect = 'follow', init = {}) {
   }
 }
 
-async function pedirConAES(url, init = {}, cab = {}) {
+async function pedirConAES(url) {
   const ua = { 'User-Agent': 'Mozilla/5.0' };
-  const conCookie = () => ({ ...ua, ...cab, Cookie: `__test=${cookieAES}` });
+  const conCookie = () => ({ ...ua, Cookie: `__test=${cookieAES}` });
 
   // 1) Intentar con la cookie guardada.
   if (cookieAES) {
-    const r = await pedir(conParam(url, 'i', '2'), conCookie(), 'manual', init);
+    const r = await pedir(conParam(url, 'i', '2'), conCookie(), 'manual');
 
     if (!RE_RETO.test(r.text)) return r;
 
@@ -304,7 +296,7 @@ async function pedirConAES(url, init = {}, cab = {}) {
   // 3) Resolverlo y repetir la petición con la cookie.
   cookieAES = resolverCookieAES(r1.text);
 
-  const r2 = await pedir(conParam(url, 'i', '2'), conCookie(), 'manual', init);
+  const r2 = await pedir(conParam(url, 'i', '2'), conCookie(), 'manual');
 
   if (RE_RETO.test(r2.text)) {
     cookieAES = null;
@@ -343,37 +335,6 @@ async function fetchJson(file) {
     // Texto plano con solo el nombre del mapa.
     return text.slice(0, 200);
   }
-}
-
-// ───────────────────────── API de cuentas (PHP) ─────────────────────────
-//
-// Solo este servidor llama a la API, con la cabecera X-API-Key. Node NO valida
-// los tokens de sesión: los reenvía y el PHP decide si son válidos.
-async function apiPost(archivo, cuerpo) {
-  const url = `${CFG.api.baseUrl}/${archivo}`;
-  const cab = {
-    'Content-Type': 'application/json',
-    'X-API-Key': CFG.api.key
-  };
-  const init = { method: 'POST', body: JSON.stringify(cuerpo) };
-
-  const r = activarAES
-    ? await pedirConAES(url, init, cab)
-    : await pedir(url, cab, 'follow', init);
-
-  if (r.text.startsWith('<')) {
-    throw new Error('la API devolvió HTML (revisa la URL o el anti-bot del hosting)');
-  }
-
-  let data = null;
-
-  try {
-    data = JSON.parse(r.text);
-  } catch {
-    throw new Error('la API no devolvió JSON');
-  }
-
-  return { ok: r.ok && !!data && data.ok === true, status: r.status, data: data || {} };
 }
 
 async function getMapList(mode) {
@@ -444,92 +405,6 @@ async function chooseMap(mode) {
 }
 
 // ───────────────────────── Utilidades ─────────────────────────
-
-// ───────────────────────── Estadísticas de cuenta ─────────────────────────
-//
-// Solo se guardan estadísticas de jugadores con sesión (token válido en el
-// join). Se acumulan en memoria y cada CFG.api.flushMs, y al desconectarse, se
-// envían a stats.php en un solo paquete.
-
-const STAT_KEYS = [
-  'monedas',
-  'muertesJuego',
-  'muertesLobby',
-  'afectadasJuego',
-  'afectadasLobby',
-  'victoriasPvp',
-  'victoriasRun'
-];
-
-const TOKEN_RE = /^[A-Za-z0-9_\-.]{20,600}$/;
-
-// Suma `n` a una estadística pendiente del jugador (invitados: no hace nada).
-function sumar(p, clave, n = 1) {
-  if (!p.token) return;
-  p.pend[clave] += n;
-}
-
-async function vaciarEstadisticas(p) {
-  if (!CFG.api.key || !p.token || p.flushing) return;
-
-  const enviar = {};
-  let hay = false;
-
-  for (const k of STAT_KEYS) {
-    enviar[k] = p.pend[k];
-    if (p.pend[k]) hay = true;
-  }
-
-  if (!hay) return;
-
-  p.flushing = true;
-
-  try {
-    const r = await apiPost('stats.php', { token: p.token, ...enviar });
-
-    if (r.ok) {
-      // Se resta solo lo enviado: lo que llegó mientras tanto queda pendiente.
-      for (const k of STAT_KEYS) p.pend[k] -= enviar[k];
-    } else if (r.data.codigo === 'token' || r.data.codigo === 'deshabilitada') {
-      // Sesión inválida o cuenta deshabilitada: se descarta lo pendiente.
-      p.token = '';
-      for (const k of STAT_KEYS) p.pend[k] = 0;
-    } else {
-      log(`Estadísticas #${p.id}: la API respondió ${r.status}`);
-    }
-  } catch (e) {
-    log(`Estadísticas #${p.id}: ${e.message}`);
-  } finally {
-    p.flushing = false;
-  }
-}
-
-setInterval(() => {
-  for (const p of players) vaciarEstadisticas(p);
-}, CFG.api.flushMs);
-
-// Pisotón sobre un jugador remoto (spawn tipo 3): destY trae el id de la víctima.
-// Se cuenta una vez por cada muerte de la víctima.
-function registrarAfectado(p, idVictima) {
-  if (p.invader || !p.room) return;
-
-  let victima = null;
-
-  for (const q of players) {
-    if (q.id === idVictima) {
-      victima = q;
-      break;
-    }
-  }
-
-  if (!victima || victima === p || victima.room !== p.room) return;
-
-  if (victima.hitBy.get(p.id) === victima.deathSeq) return;
-
-  victima.hitBy.set(p.id, victima.deathSeq);
-
-  sumar(p, p.room.status === 'lobby' ? 'afectadasLobby' : 'afectadasJuego');
-}
 
 const num = (v, def = 0, min = -1e7, max = 1e7) =>
   (typeof v === 'number' && Number.isFinite(v))
@@ -869,7 +744,6 @@ class Room {
     this.starting = true;
 
     const isPvp = this.mode === 'pvp';
-    const isHell = this.mode === 'hell';
     let map;
 
     try {
@@ -903,19 +777,16 @@ class Room {
       m.place = -1;
     }
 
-    // Infierno: classic invertido (el jugador reaparece en su último punto),
-    // sin modificadores. Las vidas no se descuentan (lo aplica el cliente con hell).
     const msg = {
       type: 1,
       map,
-      classic: isHell ? !CFG.classicMode : CFG.classicMode,
+      classic: CFG.classicMode,
       lightning: false,
       mirror: false,
-      gravity: false,
-      hell: isHell
+      gravity: false
     };
 
-    if (!isPvp && !isHell && Math.random() < CFG.modifierChance) {
+    if (!isPvp && Math.random() < CFG.modifierChance) {
       msg[pick(['lightning', 'mirror', 'gravity'])] = true;
     }
 
@@ -953,7 +824,7 @@ class Room {
     if (this.status !== 'playing' || !this.startedAt) return;
 
     // La muerte se registra para todos los modos y queda guardada.
-    if (s.died && !p.dead && this.mode !== 'hell') {
+    if (s.died && !p.dead) {
       p.dead = true;
       this.checkEnd();
     }
@@ -965,7 +836,6 @@ class Room {
     if (s.flagFinished && !p.finished) {
       p.finished = true;
       p.place = this.nextPlace++;
-      if (p.place === 0) sumar(p, 'victoriasRun');
 
       send(p.ws, {
         type: 2,
@@ -1019,7 +889,6 @@ class Room {
         const w = alive[0];
 
         if (w) {
-          sumar(w, 'victoriasPvp');
           send(w.ws, {
             type: 2,
             placing: 1
@@ -1278,17 +1147,6 @@ class Player {
     this.strikes = 0;
     this.lastChat = 0;
 
-    // Cuenta (solo si envió un token válido al unirse).
-    this.token = '';
-    this.pend = {
-      monedas: 0, muertesJuego: 0, muertesLobby: 0,
-      afectadasJuego: 0, afectadasLobby: 0,
-      victoriasPvp: 0, victoriasRun: 0
-    };
-    this.flushing = false;
-    this.deathSeq = 0;
-    this.hitBy = new Map();
-
     // Estado de red.
     this.f = newFields();
     this.snap = null;
@@ -1347,11 +1205,10 @@ function applyStateFrame(p, m) {
 
     if (i === 14) {
       // Eventos de un solo uso; se reenvían una vez y no se guardan.
-      for (const s of cleanSpawns(v)) {
-        // Tipo 3 = pisotón sobre un fantasma; destY es el id del jugador pisado.
-        if (s[0] === 3) registrarAfectado(p, s[3]);
-
-        if (p.spawnsOut.length < 16) p.spawnsOut.push(s);
+      if (p.spawnsOut.length < 16) {
+        for (const s of cleanSpawns(v)) {
+          p.spawnsOut.push(s);
+        }
       }
 
       continue;
@@ -1419,13 +1276,10 @@ const handlers = {
 
     p.setNickname(cleanText(m.nickname, 21) || 'MARIO');
 
-    p.token = typeof m.token === 'string' && TOKEN_RE.test(m.token) ? m.token : '';
-
     // Invasión = rol dentro de una sala de carrera, no un modo aparte.
     p.invader = m.invadeMode === true && m.pvpMode !== true;
 
-    const hell = m.hellMode === true && !p.invader && m.pvpMode !== true;
-    const mode = m.pvpMode === true ? 'pvp' : (hell ? 'hell' : 'race');
+    const mode = m.pvpMode === true ? 'pvp' : 'race';
 
     const room = p.invader ? findInvadeRoom() : findRoom(mode);
 
@@ -1557,27 +1411,6 @@ const handlers = {
   },
 
   // El cliente avisa que entra (o sale) del modo offline / crear nivel.
-  // Monedas recogidas por el jugador (suman al total de su cuenta).
-  12(p, m) {
-    if (p.invader) return;
-    sumar(p, 'monedas', int(m.coins, 0, 0, 50));
-  },
-
-  // El cliente avisa que SU jugador murió (cuenta como muerte de lobby o de juego).
-  13(p) {
-    if (!p.room) return;
-
-    p.deathSeq++;
-
-    if (p.invader) return;
-
-    if (p.room.status === 'lobby') {
-      sumar(p, 'muertesLobby');
-    } else if (p.room.status === 'playing' || p.room.status === 'ending') {
-      sumar(p, 'muertesJuego');
-    }
-  },
-
   22(p, m) {
     setOffline(p, m.offline === true);
   }
@@ -1791,7 +1624,7 @@ async function construirInfo() {
 
     salas.push({
       id: r.id,
-      modo: r.mode === 'pvp' ? 'pvp' : (r.mode === 'hell' ? 'infierno' : 'correr'),
+      modo: r.mode === 'pvp' ? 'pvp' : 'correr',
       estado: ESTADO_SALA[r.status] || r.status,
       mapa: r.map,
       jugadores: r.mode === 'pvp' ? r.members.size : corredores,
@@ -1964,7 +1797,6 @@ wss.on('connection', (ws, req) => {
     );
 
     players.delete(p);
-    vaciarEstadisticas(p);
 
     if (p.room) {
       p.room.remove(p);
@@ -2155,7 +1987,6 @@ if (CFG.bandwidthLogMs > 0) {
 server.listen(CFG.port, () => {
   log(`Servidor Mario Royale escuchando en el puerto ${CFG.port}`);
   log(`Mapas externos: ${CFG.maps.baseUrl} (activarAES = ${activarAES})`);
-  log(`API de cuentas: ${CFG.api.baseUrl} ` + (CFG.api.key ? '(con API_KEY)' : '(SIN API_KEY: no se guardan estadísticas)'));
 });
 
 process.on('SIGTERM', () => {
