@@ -65,7 +65,7 @@ const CFG = {
   minPlayersToStart: Math.max(2, parseInt(process.env.MIN_PLAYERS, 10) || 2),
 
   // Espera configurable desde que entra el segundo jugador.
-  lobbyWaitMs: parseInt(process.env.LOBBY_WAIT_MS, 10) || 30000,
+  lobbyWaitMs: parseInt(process.env.LOBBY_WAIT_MS, 10) || 15000,
 
   countdownMs: 10000,
   matchMaxMs: parseInt(process.env.MATCH_MAX_MS, 10) || 6 * 60 * 1000,
