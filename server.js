@@ -809,7 +809,9 @@ class Room {
     const msg = {
       type: 1,
       map,
-      classic: isHell ? !CFG.classicMode : CFG.classicMode,
+      classic: isHell ? !CFG.classicMode
+	  : this.mode === 'race' ? Math.random() < 0.5
+	  : CFG.classicMode,
       hell: isHell,
       lightning: false,
       mirror: false,
