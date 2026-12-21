@@ -31,6 +31,8 @@
  *   7  creación                         5/6/7 eventos del mundo
  *   10 chat (GLOBAL: menú, lobby, juego) 8  podio
  *   21 lista de mapas                   9  termina cuenta atrás
+ *   22 modo offline/crear nivel         (en ese modo SOLO se atiende chat 10,
+ *      {offline:true|false}              lista de mapas 21 y el aviso 22)
  *                                       10 chat
  *                                       21 lista de mapas
  *                                       31 jugador salió  {type:31,id}
@@ -131,6 +133,11 @@ const MAP_ENDPOINTS = {
     list: 'mapas_especiales.php',
     chosen: 'mapa_elegido_especial.php',
     fallback: process.env.FALLBACK_MAP_SPECIAL || 'world-1.json',
+  },
+  // Lista COMPLETA de niveles: la usan los jugadores en modo offline (type 21).
+  all: {
+    list: 'mapas_todos.php',
+    fallback: 'world-1.json',
   },
 };
 
@@ -341,6 +348,20 @@ async function getMapList(mode) {
     if (cached) return cached.list;
     throw e;
   }
+}
+
+// Lista completa para el modo offline. Si varios la piden a la vez comparten
+// una sola petición a mapas_todos.php (además de la caché de getMapList).
+let allMapsInflight = null;
+
+function getAllMaps() {
+  if (!allMapsInflight) {
+    allMapsInflight = getMapList('all').finally(() => {
+      allMapsInflight = null;
+    });
+  }
+
+  return allMapsInflight;
 }
 
 // Nunca lanza error: siempre devuelve algún mapa.
@@ -1104,6 +1125,10 @@ class Player {
     this.dead = false;
     this.place = -1;
     this.alive = true;
+
+    // Modo offline / crear nivel: sigue conectado (para el chat y la lista de
+    // mapas) pero NO está en ninguna sala y no recibe ni manda nada más.
+    this.offline = false;
     this.tokens = 300;
     this.lastRefill = Date.now();
     this.strikes = 0;
@@ -1196,10 +1221,35 @@ function applyStateFrame(p, m) {
 
 // ───────────────────────── Mensajes ─────────────────────────
 
+// Mensajes que se aceptan de un jugador en modo offline / crear nivel.
+const OFFLINE_ALLOWED = new Set([4, 10, 21, 22]);
+
+function setOffline(p, on) {
+  if (p.offline === on) return;
+
+  p.offline = on;
+
+  if (on && p.room) {
+    // Por si acaso seguía en una sala: sale de ella.
+    p.room.remove(p);
+  }
+
+  // Al volver al modo normal se le mandan de nuevo los contadores.
+  p.lastCountersKey = '';
+  p.lastCountersAt = 0;
+
+  log(`#${p.id} ${on ? 'entra al' : 'sale del'} modo offline/crear nivel`);
+
+  scheduleCounters();
+}
+
 const handlers = {
 
   // Unirse o regresar al lobby.
   4(p, m) {
+    // Quien se une a una sala ya no está en modo offline.
+    setOffline(p, false);
+
     const previousRoom = p.room;
 
     if (previousRoom) {
@@ -1328,12 +1378,28 @@ const handlers = {
     }
   },
 
-  // Lista de mapas (el cliente la ignora si viene vacía).
+  // Lista de mapas. Solo los jugadores en modo offline reciben la lista
+  // COMPLETA (mapas_todos.php); al resto se le responde vacío.
   21(p) {
-    send(p.ws, {
-      type: 21,
-      maps: []
-    });
+    if (!p.offline) {
+      send(p.ws, { type: 21, maps: [] });
+      return;
+    }
+
+    getAllMaps()
+      .then((list) => {
+        if (!p.offline) return; // ya salió del modo offline: no mandarle nada
+        send(p.ws, { type: 21, maps: list.slice(0, 1000) });
+      })
+      .catch((e) => {
+        log(`Mapas[all]: falló ${MAP_ENDPOINTS.all.list}: ${e.message}`);
+        if (p.offline) send(p.ws, { type: 21, maps: [] });
+      });
+  },
+
+  // El cliente avisa que entra (o sale) del modo offline / crear nivel.
+  22(p, m) {
+    setOffline(p, m.offline === true);
   }
 };
 
@@ -1359,6 +1425,19 @@ function onMessage(p, raw, isBinary) {
     m = JSON.parse(raw.toString());
   } catch {
     return;
+  }
+
+  // Modo offline / crear nivel: solo chat, lista de mapas, aviso de modo y
+  // (volver a) unirse. Todo lo demás se descarta sin procesarlo.
+  if (p.offline) {
+    if (
+      Array.isArray(m) ||
+      !m ||
+      typeof m.type !== 'number' ||
+      !OFFLINE_ALLOWED.has(m.type)
+    ) {
+      return;
+    }
   }
 
   // Estado del jugador en formato compacto.
@@ -1395,9 +1474,16 @@ const server = http.createServer((req, res) => {
       'Content-Type': 'application/json'
     });
 
+    let offlineCount = 0;
+
+    for (const pl of players) {
+      if (pl.offline) offlineCount++;
+    }
+
     return res.end(JSON.stringify({
       ok: true,
       players: players.size,
+      offline: offlineCount,
       rooms: rooms.size,
       traffic: {
         mbIn: +(traffic.bytesIn / 1048576).toFixed(3),
@@ -1522,6 +1608,9 @@ function pushCounters() {
   const total = players.size;
 
   for (const p of players) {
+    // En modo offline / crear nivel no se le manda nada (ni contadores).
+    if (p.offline) continue;
+
     const r = p.room;
 
     let lobbySize = 0;
