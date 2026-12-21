@@ -67,6 +67,12 @@ const CFG = {
   countdownMs: 10000,
   matchMaxMs: parseInt(process.env.MATCH_MAX_MS, 10) || 6 * 60 * 1000,
   endGraceMs: 45000,
+  // Cuando ya no queda nadie con vida en una sala, espera este tiempo (ms) antes
+  // de devolver a SUS jugadores al lobby (deja ver la animación de muerte).
+  // 0 = al instante. Se puede cambiar con ALL_DEAD_DELAY_MS.
+  allDeadDelayMs: Number.isFinite(parseInt(process.env.ALL_DEAD_DELAY_MS, 10))
+    ? Math.max(0, parseInt(process.env.ALL_DEAD_DELAY_MS, 10))
+    : 3000,
   classicMode: process.env.RUSH !== '1',
   modifierChance: 0.12,
   allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
@@ -821,9 +827,25 @@ class Room {
     }
   }
 
+  // Pasa ESTA sala a 'ending' y, pasado ms, la termina (todos sus jugadores
+  // reciben type 32 y vuelven al lobby). No toca a ninguna otra sala.
+  finishSoon(reason, ms) {
+    if (this.status !== 'playing') return;
+
+    this.status = 'ending';
+
+    if (ms > 0) {
+      this.later(() => this.end(reason), ms);
+      scheduleCounters();
+    } else {
+      this.end(reason);
+    }
+  }
+
   checkEnd() {
     if (this.status !== 'playing') return;
 
+    // ── PVP: termina cuando queda 1 vivo o ninguno ──
     if (this.mode === 'pvp') {
       if (this.startCount < 2 || !this.startedAt) return;
 
@@ -845,19 +867,31 @@ class Room {
           });
         }
 
-        this.later(() => this.end('winner'), 8000);
-        this.status = 'ending';
+        // Con ganador se deja ver el podio; si murieron todos, vuelta rápida.
+        this.finishSoon(
+          w ? 'winner' : 'all-dead',
+          w ? 8000 : CFG.allDeadDelayMs
+        );
       }
 
-    } else {
-      const racers = [...this.members].filter(m => !m.invader);
+      return;
+    }
 
-      if (racers.length === 0) {
-        // Solo quedan invasores: no hay nadie a quien estorbar.
-        this.end('no-racers');
-      } else if (racers.every(m => m.finished)) {
-        this.end('all-finished');
-      }
+    // ── Correr (e invasores que van dentro de la sala de correr) ──
+    const racers = [...this.members].filter(m => !m.invader);
+
+    if (racers.length === 0) {
+      // Solo quedan invasores: no hay nadie a quien estorbar.
+      this.end('no-racers');
+    } else if (racers.every(m => m.finished)) {
+      this.end('all-finished');
+    } else if (racers.every(m => m.dead || m.finished)) {
+      // Nadie sigue con vida en carrera: todos murieron (o murieron los que
+      // no llegaron a la meta). Los invasores también vuelven al lobby.
+      this.finishSoon(
+        racers.some(m => m.finished) ? 'all-done' : 'all-dead',
+        CFG.allDeadDelayMs
+      );
     }
   }
 
@@ -1539,6 +1573,15 @@ function pushCounters() {
 setInterval(() => {
   for (const r of rooms) {
     r.tryStart();
+
+    // Red de seguridad: revisa si ESTA sala ya se quedó sin nadie con vida.
+    if (r.status === 'playing' && r.startedAt) {
+      try {
+        r.checkEnd();
+      } catch (e) {
+        log('Error en checkEnd', e);
+      }
+    }
   }
 
   pushCounters();
