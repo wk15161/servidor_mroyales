@@ -1,25 +1,58 @@
 'use strict';
 
 /**
- * Servidor multijugador para el cliente desofuscado de Mario Royale.
- * Protocolo: JSON sobre WebSocket.
+ * Servidor multijugador para el cliente desofuscado de Mario Royale (v2).
+ * Protocolo: JSON sobre WebSocket, optimizado para gastar poco ancho de banda.
  *
- * Cliente -> servidor            Servidor -> cliente
- *   0  estado del jugador          0  estado de otro jugador (+ id)
- *   4  unirse (nick, pvp, invade)  1  inicio de partida
- *   5  bloque                      2  posición final
- *   6  objeto/enemigo              3  contadores
- *   7  creación                     5/6/7 eventos del mundo
- *   10 chat                        8  podio
- *   21 lista de mapas              9  termina cuenta atrás
- *                                  10 chat
- *                                  21 lista de mapas
+ * ─────────────────────────── Resumen de la v2 ───────────────────────────
+ *  1. Estado de jugadores (lo que más tráfico generaba):
+ *       - El cliente ya NO manda un objeto JSON de ~700 bytes por tick. Manda
+ *         un arreglo compacto  [mascara, v1, v2, ...]  con SOLO los campos que
+ *         cambiaron desde su último envío (ver tabla FIELDS más abajo).
+ *       - El servidor NO reenvía cada paquete al instante. Acumula el estado
+ *         más reciente de cada jugador y cada CFG.stateTickMs (50 ms) manda UN
+ *         solo lote por receptor, con deltas calculados contra lo último que
+ *         ESE receptor ya tiene (si se perdió algo, recibe el estado completo).
+ *       - Solo recibe a un jugador quien está en su mismo mundo/zona (los demás
+ *         no lo dibujan), y los muy lejanos se actualizan a menor frecuencia.
+ *       - Salas grandes bajan solas su frecuencia de lote.
+ *  2. Contadores (type 3): ya no se mandan cada segundo a todos; solo cuando
+ *     cambia algo (más un latido cada 10 s). globalVersion solo ocasionalmente.
+ *  3. Mapas: el servidor ya no conoce la lista. Los pide a PHP externo
+ *     (MAPS_BASE_URL) con caché y varios respaldos.
+ *  4. Eventos nuevos: 31 = un jugador salió de la sala, 32 = la sala terminó.
+ *  5. /health muestra bytes enviados/recibidos para medir el consumo real.
+ *
+ * Cliente -> servidor                 Servidor -> cliente
+ *   [mask, ...]  estado (delta)         [[id,mask,...],...] lote de estados
+ *   4  unirse (nick, pvp, invade)       1  inicio de partida
+ *   5  bloque                           2  posición final
+ *   6  objeto/enemigo                   3  contadores
+ *   7  creación                         5/6/7 eventos del mundo
+ *   10 chat (GLOBAL: menú, lobby, juego) 8  podio
+ *   21 lista de mapas                   9  termina cuenta atrás
+ *                                       10 chat
+ *                                       21 lista de mapas
+ *                                       31 jugador salió  {type:31,id}
+ *                                       32 sala terminada {type:32}
+ *
+ * Requiere Node 18+ (usa fetch global).
  */
 
 const http = require('http');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 // ───────────────────────── Configuración ─────────────────────────
+
+// true  = el host de mapas es InfinityFree (kesug.com, etc.) y tiene el reto
+//         anti-bot AES: se resuelve y se envía la cookie __test.
+// false = host normal, sin esa verificación: fetch directo.
+// También se puede cambiar con la variable de entorno ACTIVAR_AES=1 / 0.
+const activarAES = process.env.ACTIVAR_AES
+  ? process.env.ACTIVAR_AES === '1'
+  : true;
+
 const CFG = {
   port: parseInt(process.env.PORT, 10) || 8080,
   globalVersion: process.env.GLOBAL_VERSION || 'a1cb92b4-8244-4653-9915-5264564cd19d',
@@ -38,97 +71,302 @@ const CFG = {
   modifierChance: 0.12,
   allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
   chatMaxLen: 120,
+
+  // ── Red ──
+  // Cada cuántos ms se envía el lote de estados a cada jugador.
+  // 50 = 20 lotes/s. Súbelo (ej. 66 o 100) para gastar aún menos.
+  stateTickMs: parseInt(process.env.STATE_TICK_MS, 10) || 50,
+  // Jugadores a más de esta distancia horizontal (px) se actualizan menos.
+  farDistance: parseInt(process.env.FAR_DISTANCE, 10) || 2500,
+  // Los lejanos se mandan 1 de cada N lotes.
+  farEveryTicks: Math.max(1, parseInt(process.env.FAR_EVERY_TICKS, 10) || 4),
+  // Si un socket tiene más de esto sin enviar (conexión lenta) se omiten lotes.
+  maxBufferedBytes: 512 * 1024,
+  // Latido de contadores aunque no cambien (ms).
+  countersKeepaliveMs: 10000,
+  // Cada cuánto repetir globalVersion al mismo cliente (ms).
+  versionRepeatMs: 5 * 60 * 1000,
+  // Registro de tráfico en consola (ms). 0 = desactivado.
+  bandwidthLogMs: parseInt(process.env.BW_LOG_MS, 10) || 5 * 60 * 1000,
+
+  // ── Mapas externos (PHP) ──
+  maps: {
+    baseUrl: (process.env.MAPS_BASE_URL || 'https://mroyales.kesug.com/logic/').replace(/\/+$/, ''),
+    // Clave opcional; se envía como ?key=... para que solo tu servidor use los PHP.
+    token: process.env.MAPS_TOKEN || '',
+    timeoutMs: parseInt(process.env.MAPS_TIMEOUT_MS, 10) || 3000,
+    cacheMs: parseInt(process.env.MAPS_CACHE_MS, 10) || 10 * 60 * 1000,
+  },
 };
 
-// ───────────────────────── Mapas ─────────────────────────
+// ───────────────────────── Mapas (externos) ─────────────────────────
+//
+// Cada modo de juego usa una "categoría" del sitio externo.
+//   race -> correr   (también las partidas donde entran invasores)
+//   pvp  -> pvp
+//   special -> especial (hoy NO lo usa ningún modo; queda listo para cuando
+//                        se defina para qué sirven los mapas especiales)
+//
+// list   : PHP que devuelve la lista de mapas en JSON  (["a.json","b.json"])
+// chosen : PHP que ELIGE el mapa y devuelve su nombre  ({"mapa":"a.json"})
+// fallback: último recurso si el sitio externo no responde y no hay caché.
+const MAP_ENDPOINTS = {
+  race: {
+    list: 'mapas_correr.php',
+    chosen: 'mapa_elegido_correr.php',
+    fallback: process.env.FALLBACK_MAP_RACE || 'world-1.json',
+  },
+  pvp: {
+    list: 'mapas_pvp.php',
+    chosen: 'mapa_elegido_pvp.php',
+    fallback: process.env.FALLBACK_MAP_PVP || 'pvp-overworld1.json',
+  },
+  special: {
+    list: 'mapas_especiales.php',
+    chosen: 'mapa_elegido_especial.php',
+    fallback: process.env.FALLBACK_MAP_SPECIAL || 'world-1.json',
+  },
+};
 
-const RACE_MAPS = [
-  'world-1.json',
-  'world-2.json',
-  'world-3.json',
-  'world-4.json',
-  'world-5.json',
-  'world-6.json',
-  'world-7.json',
-  'world-8.json',
-  'world-smb2.json',
-  'world-smb3.json',
-  'world-snow.json',
-  'world-neon.json',
-  'world-yi.json',
-  'world-pastel.json',
-  'world-minecraft.json',
-  'world-virtual.json',
-  'world-xexyz.json',
-  'Mega_World.json',
-  'XP_World_1.json',
-  'night-1.json',
-  'world-7Rev.json',
-  'world-XP1.json',
-  'world-XP2.json',
-  'world-lost1.json',
-  'world-lost2.json',
-  'world-lost3.json',
-  'world-lost4.json',
-  'world-lost5.json',
-  'world-lost6.json',
-  'world-lost7.json',
-  'world-lost8.json',
-  'world-lost9.json',
-  'world-losta.json',
-  'world-lostb.json',
-  'world-lostc.json',
-  'world-lostd.json',
-  'world-m.json',
-  'world-ml.json',
-  'world-mleap.json',
-  'world-p.json',
-  'world-s.json',
-  'world-special2.json',
-  'world-special3.json',
-  'world-special6-v1.0.2.json',
-  'world-stiz-w1.json',
-  'world-wingy.json',
-  'world-yi[!].json',
-  'race_pastel.json',
-  'surprise.json'
-];
+// El cliente carga "maps/" + nombre, así que solo se aceptan nombres seguros.
+const MAP_NAME_RE = /^[A-Za-z0-9_\-.\[\]!() ]{1,80}$/;
 
-const FEATURED_RACE_MAPS = [
-  'world-snow.json',
-  'night-1.json',
-  'world-pastel.json',
-  'world-minecraft.json'
-];
+const mapListCache = {};   // modo -> { at, list }
+const lastGoodMap = {};    // modo -> último mapa válido recibido
 
-const FEATURED_RACE_MAPS1 = [
-  'world-snow.json',
-  'night-1.json',
-  'world-pastel.json',
-  'world-minecraft.json',
-  'world-lost1.json',
-  'world-lost2.json',
-  'world-lost3.json',
-  'world-lost4.json',
-  'world-lost5.json',
-  'world-lost6.json',
-  'world-lost7.json',
-  'world-lost8.json',
-  'world-lost9.json',
-  'world-losta.json',
-  'world-lostb.json',
-  'world-lostc.json',
-  'world-lostd.json',
-  'surprise.json'
-];
+function normalizeMapName(v) {
+  if (typeof v !== 'string') return null;
+  let s = v.trim();
+  if (!s) return null;
+  if (!/\.json$/i.test(s)) s += '.json';
+  if (s.includes('..') || !MAP_NAME_RE.test(s)) return null;
+  return s;
+}
 
-const PVP_MAPS = [
-  'pvp-overworld1.json',
-  'pvp-goodgrief.json',
-  'pvp-l-0-1-2.json',
-  'pvp-l-all.json',
-  'pvp-snow.json'
-];
+// Acepta {"mapa":"x.json"}, "x.json", ["x.json"], {"map":...}, texto plano...
+function extractMapName(data) {
+  if (typeof data === 'string') return normalizeMapName(data);
+
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      const n = extractMapName(item);
+      if (n) return n;
+    }
+    return null;
+  }
+
+  if (data && typeof data === 'object') {
+    for (const k of ['mapa', 'map', 'archivo', 'file', 'nombre', 'name', 'json']) {
+      if (typeof data[k] === 'string') {
+        const n = normalizeMapName(data[k]);
+        if (n) return n;
+      }
+    }
+  }
+
+  return null;
+}
+
+// Acepta ["a.json",...], {"mapas":[...]}, [{"nombre":"a.json"},...]
+function extractMapList(data) {
+  let arr = data;
+
+  if (!Array.isArray(arr) && arr && typeof arr === 'object') {
+    for (const k of ['mapas', 'maps', 'lista', 'list', 'data']) {
+      if (Array.isArray(arr[k])) {
+        arr = arr[k];
+        break;
+      }
+    }
+  }
+
+  if (!Array.isArray(arr)) return [];
+
+  const out = [];
+
+  for (const item of arr) {
+    const n = extractMapName(item);
+    if (n && !out.includes(n)) out.push(n);
+  }
+
+  return out;
+}
+
+// ───────────────────────── Anti-bot de InfinityFree (AES) ─────────────────────────
+//
+// Si activarAES es true, las peticiones a los PHP resuelven primero el reto
+// de InfinityFree (var a/b/c = toNumbers("...")) y envían la cookie __test.
+// Si es false, se hace un fetch normal (hosting sin esa verificación).
+// La cookie calculada se guarda en memoria y se reutiliza; solo se vuelve a
+// resolver el reto si el host la rechaza (vuelve a mostrar el desafío).
+
+const RE_RETO = /toNumbers\("[0-9a-f]+"\)/;
+let cookieAES = null;
+
+function conParam(url, clave, valor) {
+  return url + (url.includes('?') ? '&' : '?') + clave + '=' + valor;
+}
+
+// Equivale a slowAES.decrypt(c, 2, a, b) del JavaScript de la página.
+function resolverCookieAES(html) {
+  const sacar = (re) => {
+    const m = html.match(re);
+    if (!m) throw new Error('no se encontró en el desafío AES: ' + re);
+    return m[1];
+  };
+
+  const a = sacar(/var a=toNumbers\("([0-9a-f]+)"\)/);
+  const b = sacar(/b=toNumbers\("([0-9a-f]+)"\)/);
+  const c = sacar(/c=toNumbers\("([0-9a-f]+)"\)/);
+
+  const clave = Buffer.from(a, 'hex');
+  const iv = Buffer.from(b, 'hex');
+  const cifrado = Buffer.from(c, 'hex');
+
+  const d = crypto.createDecipheriv(`aes-${clave.length * 8}-cbc`, clave, iv);
+  d.setAutoPadding(false); // AES/CBC/NoPadding
+
+  return Buffer.concat([d.update(cifrado), d.final()]).toString('hex');
+}
+
+// Una petición con su propio timeout. Devuelve { ok, status, text }.
+async function pedir(url, extra = {}, redirect = 'follow') {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), CFG.maps.timeoutMs);
+
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      redirect,
+      headers: {
+        'Accept': 'application/json, text/plain;q=0.8',
+        'User-Agent': 'mroyale-server/2.0',
+        ...extra
+      }
+    });
+
+    const text = (await res.text()).replace(/^\uFEFF/, '').trim();
+
+    return { ok: res.ok, status: res.status, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pedirConAES(url) {
+  const ua = { 'User-Agent': 'Mozilla/5.0' };
+  const conCookie = () => ({ ...ua, Cookie: `__test=${cookieAES}` });
+
+  // 1) Intentar con la cookie guardada.
+  if (cookieAES) {
+    const r = await pedir(conParam(url, 'i', '2'), conCookie(), 'manual');
+
+    if (!RE_RETO.test(r.text)) return r;
+
+    cookieAES = null; // caducó o fue rechazada: rehacer el reto
+  }
+
+  // 2) Pedir el desafío.
+  const r1 = await pedir(conParam(url, 'i', '1'), ua, 'manual');
+
+  if (!RE_RETO.test(r1.text)) return r1; // el host no puso reto esta vez
+
+  // 3) Resolverlo y repetir la petición con la cookie.
+  cookieAES = resolverCookieAES(r1.text);
+
+  const r2 = await pedir(conParam(url, 'i', '2'), conCookie(), 'manual');
+
+  if (RE_RETO.test(r2.text)) {
+    cookieAES = null;
+    throw new Error('el reto AES sigue apareciendo aun enviando la cookie __test');
+  }
+
+  return r2;
+}
+
+async function fetchJson(file) {
+  let url = `${CFG.maps.baseUrl}/${file}`;
+
+  if (CFG.maps.token) {
+    url += `?key=${encodeURIComponent(CFG.maps.token)}`;
+  }
+
+  const r = activarAES ? await pedirConAES(url) : await pedir(url);
+
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+
+  const text = r.text;
+
+  if (text.startsWith('<')) {
+    throw new Error(
+      'la respuesta es HTML, no JSON (' +
+      (activarAES
+        ? 'revisa que la URL y el PHP sean correctos'
+        : '¿protección anti-bot del hosting? prueba con activarAES = true') +
+      ')'
+    );
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    // Texto plano con solo el nombre del mapa.
+    return text.slice(0, 200);
+  }
+}
+
+async function getMapList(mode) {
+  const ep = MAP_ENDPOINTS[mode] || MAP_ENDPOINTS.race;
+  const cached = mapListCache[mode];
+
+  if (cached && Date.now() - cached.at < CFG.maps.cacheMs) {
+    return cached.list;
+  }
+
+  try {
+    const list = extractMapList(await fetchJson(ep.list));
+
+    if (!list.length) throw new Error('lista vacía');
+
+    mapListCache[mode] = { at: Date.now(), list };
+    return list;
+  } catch (e) {
+    // Mejor una lista vieja que ninguna.
+    if (cached) return cached.list;
+    throw e;
+  }
+}
+
+// Nunca lanza error: siempre devuelve algún mapa.
+async function chooseMap(mode) {
+  const ep = MAP_ENDPOINTS[mode] || MAP_ENDPOINTS.race;
+
+  // 1) Que el sitio externo elija.
+  try {
+    const name = extractMapName(await fetchJson(ep.chosen));
+
+    if (name) {
+      lastGoodMap[mode] = name;
+      return name;
+    }
+
+    throw new Error('respuesta sin nombre de mapa válido');
+  } catch (e) {
+    log(`Mapas[${mode}]: falló ${ep.chosen}: ${e.message}`);
+  }
+
+  // 2) Elegir al azar de la lista (caché o recién pedida).
+  try {
+    const name = pick(await getMapList(mode));
+    lastGoodMap[mode] = name;
+    return name;
+  } catch (e) {
+    log(`Mapas[${mode}]: falló ${ep.list}: ${e.message}`);
+  }
+
+  // 3) Último mapa que sí funcionó, 4) respaldo fijo.
+  return lastGoodMap[mode] || normalizeMapName(ep.fallback) || 'world-1.json';
+}
 
 // ───────────────────────── Utilidades ─────────────────────────
 
@@ -142,6 +380,8 @@ const int = (v, def = 0, min = -1e7, max = 1e7) =>
 
 const bool = v => v === true;
 const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const r1 = v => Math.round(v * 10) / 10;
+const r2 = v => Math.round(v * 100) / 100;
 
 const cleanText = (s, max) =>
   String(s == null ? '' : s)
@@ -156,9 +396,121 @@ const cleanColor = c =>
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
-function send(ws, obj) {
+// Contadores de tráfico (para /health y el registro periódico).
+const traffic = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0 };
+
+// Envía un texto ya serializado.
+function sendRaw(ws, str) {
   if (ws.readyState === 1) {
-    ws.send(typeof obj === 'string' ? obj : JSON.stringify(obj));
+    traffic.bytesOut += Buffer.byteLength(str);
+    traffic.msgsOut++;
+    ws.send(str);
+  }
+}
+
+function send(ws, obj) {
+  sendRaw(ws, typeof obj === 'string' ? obj : JSON.stringify(obj));
+}
+
+// ───────────────────────── Campos del estado ─────────────────────────
+//
+// Mismo orden en cliente y servidor. Cada mensaje de estado es
+//   [mascara, valor, valor, ...]
+// y el bit i de la máscara indica que el campo i viene en el mensaje.
+//
+//  idx  campo             notas
+//   0   skin
+//   1   animationState
+//   2   speedFactor       2 decimales
+//   3   direction         -1, 0, 1
+//   4   x                 1 decimal
+//   5   y                 1 decimal
+//   6   world
+//   7   zone
+//   8   flags             bit0 flagFinished, bit1 starPower, bit2 fireAnim,
+//                         bit3 died, bit4 isGhost, bit5 ghostDead,
+//                         bit6 frameOverride, bit7 ghostly
+//   9   fireballs         [[fbId,x,y,dir,world,zone,animState],...]
+//  10   ghostType
+//  11   ghostAnimState
+//  12   ghostAnimSpeed    2 decimales
+//  13   frameIndex
+//  14   spawns            EVENTOS de un solo uso (no se guardan en el estado)
+//                         [[spawnType,x,y,destY,slow,dir,world,zone],...]
+//  15   nickname          solo servidor -> cliente, en el estado completo
+const STATE_FIELDS = 14;           // campos 0..13 son "estado persistente"
+const BIT_SPAWNS = 1 << 14;
+const BIT_NICK = 1 << 15;
+const FLAG_FINISHED = 1;
+const FLAG_DIED = 8;
+
+function newFields() {
+  return [0, 0, 1, -1, 0, 0, 0, 0, 0, '[]', 0, 0, 1, 0];
+}
+
+function cleanFireballs(v) {
+  if (!Array.isArray(v)) return '[]';
+
+  const out = [];
+
+  for (const f of v.slice(0, 10)) {
+    if (!Array.isArray(f)) continue;
+
+    out.push([
+      int(f[0]),
+      r1(num(f[1])),
+      r1(num(f[2])),
+      int(f[3], 1, -1, 1),
+      int(f[4], 0, 0, 999),
+      int(f[5], 0, 0, 999),
+      int(f[6], 0, 0, 99)
+    ]);
+  }
+
+  return JSON.stringify(out);
+}
+
+function cleanSpawns(v) {
+  if (!Array.isArray(v)) return [];
+
+  const out = [];
+
+  for (const s of v.slice(0, 8)) {
+    if (!Array.isArray(s)) continue;
+
+    out.push([
+      int(s[0], 0, 0, 99),
+      r1(num(s[1])),
+      r1(num(s[2])),
+      r1(num(s[3])),
+      s[4] === 1 ? 1 : 0,
+      int(s[5], 1, -1, 1),
+      int(s[6], 0, 0, 999),
+      int(s[7], 0, 0, 999)
+    ]);
+  }
+
+  return out;
+}
+
+// Normaliza el valor `v` del campo `i` que mandó el cliente.
+function cleanField(i, v) {
+  switch (i) {
+    case 0: return int(v, 0, 0, 999);
+    case 1: return int(v, 0, 0, 999);
+    case 2: return r2(num(v, 1, -100, 100));
+    case 3: return int(v, -1, -1, 1);
+    case 4: return r1(num(v));
+    case 5: return r1(num(v));
+    case 6: return int(v, 0, 0, 999);
+    case 7: return int(v, 0, 0, 999);
+    case 8: return int(v, 0, 0, 255);
+    case 9: return cleanFireballs(v);
+    case 10: return int(v, 0, 0, 10);
+    case 11: return int(v, 0, 0, 999);
+    case 12: return r2(num(v, 1, -100, 100));
+    case 13: return int(v, 0, 0, 9999);
+    default: return 0;
   }
 }
 
@@ -168,6 +520,8 @@ let nextPlayerId = 1;
 
 const players = new Set();
 const rooms = new Set();
+
+const FULL = {}; // clave de caché para "estado completo"
 
 class Room {
   constructor(mode) {
@@ -184,7 +538,27 @@ class Room {
     this.lobbyTimer = null;
     this.lobbyDeadline = 0;
 
+    // Arranque asíncrono (espera el mapa externo).
+    this.starting = false;
+    this.mapPromise = null;
+
+    this.tickN = 0;
+    this.aliveCount = 0;
+    this.mapMsg = null; // type 1 serializado, para invasores que entran con la partida en curso
+
     rooms.add(this);
+  }
+
+  // Jugadores que corren de verdad (los invasores no cuentan para iniciar,
+  // terminar ni para los contadores de "corriendo").
+  racers() {
+    let n = 0;
+
+    for (const m of this.members) {
+      if (!m.invader) n++;
+    }
+
+    return n;
   }
 
   later(fn, ms) {
@@ -197,7 +571,7 @@ class Room {
     const msg = typeof obj === 'string' ? obj : JSON.stringify(obj);
 
     for (const m of this.members) {
-      if (m !== except) send(m.ws, msg);
+      if (m !== except) sendRaw(m.ws, msg);
     }
   }
 
@@ -207,13 +581,33 @@ class Room {
     p.finished = false;
     p.dead = false;
     p.place = -1;
+
+    // Estado de red limpio para esta sala.
+    p.f = newFields();
+    p.snap = null;
+    p.dirty = false;
+    p.diffCache = new Map();
+    p.spawnsOut = [];
+    p.known = new Map();
+
+    scheduleCounters();
   }
 
   remove(p) {
-    this.members.delete(p);
+    const wasMember = this.members.delete(p);
 
     if (p.room === this) {
       p.room = null;
+    }
+
+    if (wasMember) {
+      // Avisar a los demás para que borren a este jugador (el cliente ya no
+      // depende de un timeout por falta de paquetes).
+      for (const m of this.members) {
+        m.known.delete(p.id);
+      }
+
+      this.broadcast('{"type":31,"id":' + p.id + '}');
     }
 
     if (this.members.size === 0) {
@@ -224,6 +618,8 @@ class Room {
       // Si quedan menos de dos jugadores, cancelar la cuenta.
       this.tryStart();
     }
+
+    scheduleCounters();
   }
 
   destroy() {
@@ -233,6 +629,7 @@ class Room {
 
     this.lobbyTimer = null;
     this.lobbyDeadline = 0;
+    this.mapPromise = null;
 
     this.timers.forEach(clearTimeout);
     this.timers = [];
@@ -243,16 +640,17 @@ class Room {
   // ───────────────────────── Lobby → partida ─────────────────────────
 
   tryStart() {
-    if (this.status !== 'lobby') return;
+    if (this.status !== 'lobby' || this.starting) return;
 
     // Nunca iniciar con menos de dos jugadores.
-    if (this.members.size < CFG.minPlayersToStart) {
+    if (this.racers() < CFG.minPlayersToStart) {
       if (this.lobbyTimer) {
         clearTimeout(this.lobbyTimer);
       }
 
       this.lobbyTimer = null;
       this.lobbyDeadline = 0;
+      this.mapPromise = null;
 
       return;
     }
@@ -262,6 +660,10 @@ class Room {
     if (this.lobbyTimer) return;
 
     this.lobbyDeadline = Date.now() + CFG.lobbyWaitMs;
+
+    // Pedir el mapa al sitio externo YA, mientras corre la cuenta, para que
+    // al iniciar la partida no haya que esperar la respuesta.
+    this.mapPromise = chooseMap(this.mode);
 
     log(
       `Lobby ${this.mode}: ${this.members.size} jugadores; ` +
@@ -275,7 +677,8 @@ class Room {
       if (this.status !== 'lobby') return;
 
       // Comprobar nuevamente el mínimo antes de iniciar.
-      if (this.members.size < CFG.minPlayersToStart) {
+      if (this.racers() < CFG.minPlayersToStart) {
+        this.mapPromise = null;
         return;
       }
 
@@ -284,10 +687,10 @@ class Room {
     }, CFG.lobbyWaitMs);
   }
 
-  start() {
-    if (this.status !== 'lobby') return;
+  async start() {
+    if (this.status !== 'lobby' || this.starting) return;
 
-    if (this.members.size < CFG.minPlayersToStart) {
+    if (this.racers() < CFG.minPlayersToStart) {
       return;
     }
 
@@ -298,8 +701,35 @@ class Room {
     this.lobbyTimer = null;
     this.lobbyDeadline = 0;
 
+    // Resolver el mapa (normalmente ya está listo).
+    this.starting = true;
+
+    const isPvp = this.mode === 'pvp';
+    let map;
+
+    try {
+      map = await (this.mapPromise || chooseMap(this.mode));
+    } catch {
+      map = null;
+    }
+
+    this.mapPromise = null;
+    this.starting = false;
+
+    if (!map) {
+      map = (MAP_ENDPOINTS[this.mode] || MAP_ENDPOINTS.race).fallback;
+    }
+
+    // Mientras se esperaba el mapa pudo cambiar la sala.
+    if (this.status !== 'lobby') return;
+
+    if (this.racers() < CFG.minPlayersToStart) {
+      this.tryStart();
+      return;
+    }
+
     this.status = 'playing';
-    this.startCount = this.members.size;
+    this.startCount = this.racers();
 
     // Reiniciar el estado de cada participante al comenzar esta partida.
     for (const m of this.members) {
@@ -308,11 +738,9 @@ class Room {
       m.place = -1;
     }
 
-    const isPvp = this.mode === 'pvp';
-
     const msg = {
       type: 1,
-      map: pick(isPvp ? PVP_MAPS : FEATURED_RACE_MAPS),
+      map,
       classic: CFG.classicMode,
       lightning: false,
       mirror: false,
@@ -328,7 +756,9 @@ class Room {
       `(${this.startCount} jugadores)`
     );
 
-    this.broadcast(msg);
+    this.mapMsg = JSON.stringify(msg);
+    this.broadcast(this.mapMsg);
+    scheduleCounters();
 
     // El cliente espera type 9 para comenzar.
     this.later(() => {
@@ -348,6 +778,9 @@ class Room {
   // ───────────────────────── Resultados ─────────────────────────
 
   onPlayerState(p, s) {
+    // Los invasores no compiten: no mueren, no llegan a la meta, no puntúan.
+    if (p.invader) return;
+
     if (this.status !== 'playing' || !this.startedAt) return;
 
     // La muerte se registra para todos los modos y queda guardada.
@@ -394,7 +827,7 @@ class Room {
     if (this.mode === 'pvp') {
       if (this.startCount < 2 || !this.startedAt) return;
 
-      const alive = [...this.members].filter(m => !m.dead);
+      const alive = [...this.members].filter(m => !m.dead && !m.invader);
 
       if (alive.length <= 1) {
         const w = alive[0];
@@ -416,8 +849,15 @@ class Room {
         this.status = 'ending';
       }
 
-    } else if ([...this.members].every(m => m.finished)) {
-      this.end('all-finished');
+    } else {
+      const racers = [...this.members].filter(m => !m.invader);
+
+      if (racers.length === 0) {
+        // Solo quedan invasores: no hay nadie a quien estorbar.
+        this.end('no-racers');
+      } else if (racers.every(m => m.finished)) {
+        this.end('all-finished');
+      }
     }
   }
 
@@ -428,6 +868,9 @@ class Room {
 
     this.status = 'ended';
 
+    // Avisar: el cliente deja de enviar su estado hasta volver a unirse.
+    this.broadcast('{"type":32}');
+
     // Liberar jugadores.
     // El cliente enviará type 4 para volver a unirse.
     for (const m of this.members) {
@@ -436,6 +879,147 @@ class Room {
 
     this.members.clear();
     this.destroy();
+    scheduleCounters();
+  }
+
+  // ───────────────────────── Lotes de estado ─────────────────────────
+
+  // Frecuencia de lote según el tamaño de la sala.
+  stateDivisor() {
+    const n = this.members.size;
+    return n > 40 ? 3 : (n > 20 ? 2 : 1);
+  }
+
+  flushStates() {
+    if (this.members.size < 2) {
+      // Nadie a quien enviar; solo descartar lo pendiente.
+      for (const s of this.members) {
+        s.spawnsOut = [];
+        if (s.dirty) {
+          s.snap = s.f.slice();
+          s.diffCache = new Map();
+          s.dirty = false;
+        }
+      }
+
+      return;
+    }
+
+    this.tickN++;
+
+    if (this.tickN % this.stateDivisor() !== 0) return;
+
+    const members = [...this.members];
+    let any = false;
+
+    // 1) Congelar una "foto" del estado de cada jugador que cambió.
+    for (const s of members) {
+      if (s.dirty) {
+        s.snap = s.f.slice();
+        s.diffCache = new Map();
+        s.dirty = false;
+        any = true;
+      }
+
+      s.spawnsJson = s.spawnsOut.length ? JSON.stringify(s.spawnsOut) : '';
+
+      if (s.spawnsJson) any = true;
+    }
+
+    if (!any) return;
+
+    // 2) Un lote por receptor.
+    for (const r of members) {
+      const rs = r.snap;
+      const entries = [];
+      const commits = [];
+
+      for (const s of members) {
+        if (s === r || !s.snap) continue;
+
+        const known = r.known.get(s.id);
+        const snap = s.snap;
+        let needState = known !== snap;
+
+        if (needState && rs) {
+          const sameNow = snap[6] === rs[6] && snap[7] === rs[7];
+          const wasSame = known && known[6] === rs[6] && known[7] === rs[7];
+
+          if (!sameNow && !wasSame) {
+            // Otro mundo/zona: el receptor no lo dibuja.
+            needState = false;
+          } else if (sameNow && wasSame) {
+            // Muy lejos: actualizar con menos frecuencia.
+            if (
+              Math.abs(snap[4] - rs[4]) > CFG.farDistance &&
+              this.tickN % CFG.farEveryTicks !== 0
+            ) {
+              needState = false;
+            }
+          }
+        }
+
+        const hasSpawns = s.spawnsJson !== '' && (needState || known);
+
+        if (!needState && !hasSpawns) continue;
+
+        let d = { mask: 0, vals: '' };
+
+        if (needState) {
+          const key = known || FULL;
+
+          d = s.diffCache.get(key);
+
+          if (!d) {
+            let mask = 0;
+            const vals = [];
+
+            for (let i = 0; i < STATE_FIELDS; i++) {
+              if (!known || snap[i] !== known[i]) {
+                mask |= 1 << i;
+                vals.push(snap[i]);
+              }
+            }
+
+            d = { mask, vals: vals.join(',') };
+            s.diffCache.set(key, d);
+          }
+        }
+
+        let mask = d.mask;
+        let out = d.vals;
+
+        if (hasSpawns) {
+          mask |= BIT_SPAWNS;
+          out += (out ? ',' : '') + s.spawnsJson;
+        }
+
+        if (needState && !known) {
+          mask |= BIT_NICK;
+          out += (out ? ',' : '') + s.nickJson;
+        }
+
+        entries.push('[' + s.id + ',' + mask + (out ? ',' + out : '') + ']');
+
+        if (needState) commits.push(s, snap);
+      }
+
+      if (!entries.length) continue;
+
+      // Conexión lenta: omitir el lote (no se confirma nada, así el próximo
+      // lote vuelve a calcular el delta correcto).
+      if (r.ws.bufferedAmount > CFG.maxBufferedBytes) continue;
+
+      sendRaw(r.ws, '[' + entries.join(',') + ']');
+
+      for (let i = 0; i < commits.length; i += 2) {
+        r.known.set(commits[i].id, commits[i + 1]);
+      }
+    }
+
+    for (const s of members) {
+      s.spawnsOut = [];
+    }
   }
 }
 
@@ -455,6 +1039,22 @@ function findRoom(mode) {
   return new Room(mode);
 }
 
+// Los invasores entran a una sala de carrera: prefieren una partida en curso
+// con corredores; si no hay, esperan en un lobby de carrera.
+function findInvadeRoom() {
+  let lobby = null;
+
+  for (const r of rooms) {
+    if (r.mode !== 'race' || r.members.size >= CFG.maxPlayersPerRoom) continue;
+
+    if (r.status === 'playing' && r.racers() > 0) return r;
+
+    if (r.status === 'lobby' && !lobby) lobby = r;
+  }
+
+  return lobby || new Room('race');
+}
+
 // ───────────────────────── Jugadores ─────────────────────────
 
 class Player {
@@ -463,6 +1063,8 @@ class Player {
     this.ip = ip;
     this.id = nextPlayerId++;
     this.nickname = 'MARIO';
+    this.nickJson = '"MARIO"';
+    this.invader = false;
     this.room = null;
     this.finished = false;
     this.dead = false;
@@ -472,6 +1074,25 @@ class Player {
     this.lastRefill = Date.now();
     this.strikes = 0;
     this.lastChat = 0;
+
+    // Estado de red.
+    this.f = newFields();
+    this.snap = null;
+    this.dirty = false;
+    this.diffCache = new Map();
+    this.spawnsOut = [];
+    this.spawnsJson = '';
+    this.known = new Map();
+
+    // Contadores (type 3).
+    this.lastCountersKey = '';
+    this.lastCountersAt = 0;
+    this.versionSentAt = 0;
+  }
+
+  setNickname(n) {
+    this.nickname = n;
+    this.nickJson = JSON.stringify(n);
   }
 
   allow() {
@@ -491,68 +1112,52 @@ class Player {
   }
 }
 
-// ───────────────────────── Estado del jugador ─────────────────────────
+// ───────────────────────── Estado del jugador (delta) ─────────────────────────
 
-function sanitizeState(p, m) {
-  const pos = (m.pos && typeof m.pos === 'object')
-    ? m.pos
-    : {};
+function applyStateFrame(p, m) {
+  const room = p.room;
 
-  const fireballs = (
-    Array.isArray(m.fireballs) ? m.fireballs : []
-  ).slice(0, 10).map(f => ({
-    fbId: int(f && f.fbId),
-    x: num(f && f.x),
-    y: num(f && f.y),
-    direction: int(f && f.direction, 1, -1, 1),
-    world: int(f && f.world, 0, 0, 999),
-    zone: int(f && f.zone, 0, 0, 999)
-  }));
+  if (!room || room.status === 'ended') return;
 
-  const spawns = (
-    Array.isArray(m.spawns) ? m.spawns : []
-  ).slice(0, 8).map(s => ({
-    spawnType: int(s && s.spawnType, 0, 0, 99),
-    x: num(s && s.x),
-    y: num(s && s.y),
-    destY: num(s && s.destY),
-    slowHammer: bool(s && s.slowHammer),
-    direction: int(s && s.direction, 1, -1, 1),
-    world: int(s && s.world, 0, 0, 999),
-    zone: int(s && s.zone, 0, 0, 999)
-  }));
+  const mask = int(m[0], 0, 0, 0xFFFF);
 
-  return {
-    type: 0,
-    id: p.id,
-    nickname: p.nickname,
-    skin: int(m.skin, 0, 0, 999),
-    animationState: int(m.animationState, 0, 0, 999),
-    speedFactor: num(m.speedFactor, 1, -100, 100),
-    direction: int(m.direction, -1, -1, 1),
-    deltaTime: num(m.deltaTime, 0, 0, 1e12),
-    pos: {
-      x: num(pos.x),
-      y: num(pos.y)
-    },
-    transformation: int(m.transformation, 0, 0, 20),
-    world: int(m.world, 0, 0, 999),
-    zone: int(m.zone, 0, 0, 999),
-    flagFinished: bool(m.flagFinished),
-    fireballs,
-    starPower: bool(m.starPower),
-    fireAnim: bool(m.fireAnim),
-    died: bool(m.died),
-    spawns,
-    isGhost: bool(m.isGhost),
-    ghostType: int(m.ghostType, 0, 0, 10),
-    ghostAnimState: int(m.ghostAnimState, 0, 0, 999),
-    ghostAnimSpeed: num(m.ghostAnimSpeed, 1, -100, 100),
-    ghostDead: bool(m.ghostDead),
-    frameOverride: bool(m.frameOverride),
-    frameIndex: int(m.frameIndex, 0, 0, 9999),
-    ghostly: bool(m.ghostly)
-  };
+  if (!mask) return;
+
+  let k = 1;
+  let changed = false;
+
+  for (let i = 0; i <= 14; i++) {
+    if (!(mask & (1 << i))) continue;
+
+    const v = m[k++];
+
+    if (i === 14) {
+      // Eventos de un solo uso; se reenvían una vez y no se guardan.
+      if (p.spawnsOut.length < 16) {
+        for (const s of cleanSpawns(v)) {
+          p.spawnsOut.push(s);
+        }
+      }
+
+      continue;
+    }
+
+    const clean = cleanField(i, v);
+
+    if (p.f[i] !== clean) {
+      p.f[i] = clean;
+      changed = true;
+    }
+  }
+
+  if (changed) p.dirty = true;
+
+  const flags = p.f[8];
+
+  room.onPlayerState(p, {
+    died: (flags & FLAG_DIED) !== 0,
+    flagFinished: (flags & FLAG_FINISHED) !== 0
+  });
 }
 
 // ───────────────────────── Mensajes ─────────────────────────
@@ -572,34 +1177,30 @@ const handlers = {
       previousRoom.remove(p);
     }
 
-    p.nickname = cleanText(m.nickname, 21) || 'MARIO';
+    p.setNickname(cleanText(m.nickname, 21) || 'MARIO');
 
-    const mode = m.invadeMode === true
-      ? 'invade'
-      : (m.pvpMode === true ? 'pvp' : 'race');
+    // Invasión = rol dentro de una sala de carrera, no un modo aparte.
+    p.invader = m.invadeMode === true && m.pvpMode !== true;
 
-    const room = findRoom(mode);
+    const mode = m.pvpMode === true ? 'pvp' : 'race';
+
+    const room = p.invader ? findInvadeRoom() : findRoom(mode);
 
     room.add(p);
 
     log(
-      `#${p.id} "${p.nickname}" -> sala ${mode} ` +
+      `#${p.id} "${p.nickname}"${p.invader ? ' (invasor)' : ''} -> sala ${mode} ` +
       `(${room.members.size})`
     );
 
+    // Invasor que entra con la partida ya en marcha: darle el mapa y el inicio.
+    if (p.invader && room.status === 'playing' && room.mapMsg) {
+      sendRaw(p.ws, room.mapMsg);
+
+      if (room.startedAt) send(p.ws, { type: 9 });
+    }
+
     room.tryStart();
-  },
-
-  // Estado del jugador.
-  0(p, m) {
-    const room = p.room;
-
-    if (!room || room.status === 'ended') return;
-
-    const state = sanitizeState(p, m);
-
-    room.onPlayerState(p, state);
-    room.broadcast(state, p);
   },
 
   // Bloques.
@@ -661,8 +1262,7 @@ const handlers = {
   },
 
   // Chat.
-  // En lobby o partida: solo a su sala.
-  // En el menú principal (sin sala): a todos los que también están sin sala.
+  // Es GLOBAL: lo ven todos los conectados (menú principal, lobby y partida).
   10(p, m) {
     const now = Date.now();
 
@@ -680,21 +1280,21 @@ const handlers = {
       ? p.nickname
       : (cleanText(m.name, 21) || p.nickname);
 
-    const msg = {
+    // Se serializa UNA vez y se reparte a todos.
+    const msg = JSON.stringify({
       type: 10,
       name: nick + ': ',
       text,
       color: cleanColor(m.color),
       userId: String(p.id)
-    };
+    });
 
-    // Chat global: lo ven todos los conectados (menú, lobby y partida).
     for (const other of players) {
-      if (other !== p) send(other.ws, msg);
+      if (other !== p) sendRaw(other.ws, msg);
     }
   },
 
-  // Lista de mapas.
+  // Lista de mapas (el cliente la ignora si viene vacía).
   21(p) {
     send(p.ws, {
       type: 21,
@@ -707,6 +1307,9 @@ const handlers = {
 
 function onMessage(p, raw, isBinary) {
   if (isBinary) return;
+
+  traffic.bytesIn += raw.length;
+  traffic.msgsIn++;
 
   if (!p.allow()) {
     if (++p.strikes > 50) {
@@ -721,6 +1324,17 @@ function onMessage(p, raw, isBinary) {
   try {
     m = JSON.parse(raw.toString());
   } catch {
+    return;
+  }
+
+  // Estado del jugador en formato compacto.
+  if (Array.isArray(m)) {
+    try {
+      applyStateFrame(p, m);
+    } catch (e) {
+      log('Error en estado', e);
+    }
+
     return;
   }
 
@@ -750,7 +1364,13 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({
       ok: true,
       players: players.size,
-      rooms: rooms.size
+      rooms: rooms.size,
+      traffic: {
+        mbIn: +(traffic.bytesIn / 1048576).toFixed(3),
+        mbOut: +(traffic.bytesOut / 1048576).toFixed(3),
+        msgsIn: traffic.msgsIn,
+        msgsOut: traffic.msgsOut
+      }
     }));
   }
 
@@ -806,6 +1426,8 @@ wss.on('connection', (ws, req) => {
     if (p.room) {
       p.room.remove(p);
     }
+
+    scheduleCounters();
   });
 
   ws.on('error', (err) => {
@@ -816,11 +1438,27 @@ wss.on('connection', (ws, req) => {
   });
 
   log(`Conexión #${p.id} (${ip}) — total ${players.size}`);
+
+  scheduleCounters();
 });
 
-// ───────────────────────── Contadores ─────────────────────────
+// ───────────────────────── Contadores (type 3) ─────────────────────────
+//
+// Antes se enviaban a TODOS cada segundo (~170 bytes cada vez). Ahora solo se
+// envían a quien vea un valor distinto, más un latido cada 10 s.
 
-setInterval(() => {
+let countersTimer = null;
+
+function scheduleCounters() {
+  if (countersTimer) return;
+
+  countersTimer = setTimeout(() => {
+    countersTimer = null;
+    pushCounters();
+  }, 120);
+}
+
+function pushCounters() {
   let race = 0;
   let fight = 0;
 
@@ -830,20 +1468,24 @@ setInterval(() => {
       if (r.mode === 'pvp') {
         fight += r.members.size;
       } else {
-        race += r.members.size;
+        race += r.racers();
       }
     }
 
-    r.tryStart();
+    // Vivos en partida (se calcula una vez por sala, no por jugador).
+    if (r.status === 'playing' || r.status === 'ending') {
+      let alive = 0;
+
+      for (const m of r.members) {
+        if (!m.dead && !m.invader) alive++;
+      }
+
+      r.aliveCount = alive;
+    }
   }
 
-  const base = {
-    type: 3,
-    totalPlayerCount: players.size,
-    totalRacePlayerCount: race,
-    totalFightPlayerCount: fight,
-    globalVersion: CFG.globalVersion
-  };
+  const now = Date.now();
+  const total = players.size;
 
   for (const p of players) {
     const r = p.room;
@@ -860,16 +1502,61 @@ setInterval(() => {
       (r.status === 'playing' || r.status === 'ending')
     ) {
       // En partida, mostrar solo los participantes que siguen vivos.
-      matchPlayerCount = [...r.members].filter(m => !m.dead).length;
+      matchPlayerCount = r.aliveCount;
     }
 
-    send(p.ws, {
-      ...base,
+    const key = `${total}|${race}|${fight}|${lobbySize}|${matchPlayerCount}`;
+
+    if (
+      key === p.lastCountersKey &&
+      now - p.lastCountersAt < CFG.countersKeepaliveMs
+    ) {
+      continue;
+    }
+
+    const msg = {
+      type: 3,
+      totalPlayerCount: total,
+      totalRacePlayerCount: race,
+      totalFightPlayerCount: fight,
       lobbySize,
       matchPlayerCount
-    });
+    };
+
+    // globalVersion solo al conectar y de vez en cuando.
+    if (now - p.versionSentAt >= CFG.versionRepeatMs) {
+      msg.globalVersion = CFG.globalVersion;
+      p.versionSentAt = now;
+    }
+
+    p.lastCountersKey = key;
+    p.lastCountersAt = now;
+
+    send(p.ws, msg);
   }
+}
+
+setInterval(() => {
+  for (const r of rooms) {
+    r.tryStart();
+  }
+
+  pushCounters();
 }, 1000);
+
+// ───────────────────────── Tick de estados ─────────────────────────
+
+setInterval(() => {
+  for (const r of rooms) {
+    if (r.status === 'ended') continue;
+
+    try {
+      r.flushStates();
+    } catch (e) {
+      log('Error en lote de estados', e);
+    }
+  }
+}, CFG.stateTickMs);
 
 // ───────────────────────── Latidos ─────────────────────────
 
@@ -885,10 +1572,34 @@ setInterval(() => {
   }
 }, 30000);
 
+// ───────────────────────── Registro de tráfico ─────────────────────────
+
+if (CFG.bandwidthLogMs > 0) {
+  let last = { in: 0, out: 0, t: Date.now() };
+
+  setInterval(() => {
+    const now = Date.now();
+    const secs = Math.max(1, (now - last.t) / 1000);
+    const dIn = traffic.bytesIn - last.in;
+    const dOut = traffic.bytesOut - last.out;
+
+    log(
+      `[TRÁFICO] jugadores=${players.size} salas=${rooms.size} ` +
+      `entrada=${(dIn / 1024).toFixed(1)}KB salida=${(dOut / 1024).toFixed(1)}KB ` +
+      `(${((dIn + dOut) / secs / 1024).toFixed(2)} KB/s) ` +
+      `acumulado: ${(traffic.bytesIn / 1048576).toFixed(2)}MB in / ` +
+      `${(traffic.bytesOut / 1048576).toFixed(2)}MB out`
+    );
+
+    last = { in: traffic.bytesIn, out: traffic.bytesOut, t: now };
+  }, CFG.bandwidthLogMs);
+}
+
 // ───────────────────────── Inicio ─────────────────────────
 
 server.listen(CFG.port, () => {
   log(`Servidor Mario Royale escuchando en el puerto ${CFG.port}`);
+  log(`Mapas externos: ${CFG.maps.baseUrl} (activarAES = ${activarAES})`);
 });
 
 process.on('SIGTERM', () => {
