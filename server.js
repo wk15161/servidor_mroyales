@@ -43,6 +43,7 @@
 
 const http = require('http');
 const crypto = require('crypto');
+const os = require('os');
 const { WebSocketServer } = require('ws');
 
 // ───────────────────────── Configuración ─────────────────────────
@@ -79,6 +80,14 @@ const CFG = {
   modifierChance: 0.12,
   allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
   chatMaxLen: 120,
+
+  // Contraseña para entrar a /info. Cámbiala aquí o con la variable de
+  // entorno INFO_PASSWORD. Si queda vacía, /info queda bloqueado para todos.
+  infoPassword: process.env.INFO_PASSWORD || 'idiotañ',
+
+  // Intentos fallidos permitidos en /info antes de bloquear la IP un minuto.
+  // También se puede cambiar con la variable de entorno INFO_MAX_INTENTOS.
+  infoMaxIntentos: parseInt(process.env.INFO_MAX_INTENTOS, 10) || 3,
 
   // ── Red ──
   // Cada cuántos ms se envía el lote de estados a cada jugador.
@@ -544,6 +553,7 @@ function cleanField(i, v) {
 // ───────────────────────── Estado ─────────────────────────
 
 let nextPlayerId = 1;
+let nextRoomId = 1;
 
 const players = new Set();
 const rooms = new Set();
@@ -552,7 +562,9 @@ const FULL = {}; // clave de caché para "estado completo"
 
 class Room {
   constructor(mode) {
+    this.id = nextRoomId++;
     this.mode = mode;
+    this.map = null;
     this.status = 'lobby';
     this.members = new Set();
     this.createdAt = Date.now();
@@ -783,6 +795,7 @@ class Room {
       `(${this.startCount} jugadores)`
     );
 
+    this.map = msg.map;
     this.mapMsg = JSON.stringify(msg);
     this.broadcast(this.mapMsg);
     scheduleCounters();
@@ -1468,7 +1481,249 @@ function onMessage(p, raw, isBinary) {
 
 // ───────────────────────── Servidor HTTP ─────────────────────────
 
+// ───────────────────────── /info (panel legible en español) ─────────────────────────
+
+const iniciadoEn = Date.now();
+
+// CPU del proceso: se muestrea cada 5 s (100% = un núcleo completo).
+const cpuMuestra = { t: process.hrtime.bigint(), u: process.cpuUsage(), pct: 0 };
+
+setInterval(() => {
+  const t = process.hrtime.bigint();
+  const u = process.cpuUsage();
+  const dt = Number(t - cpuMuestra.t) / 1000; // µs
+  const dc = (u.user - cpuMuestra.u.user) + (u.system - cpuMuestra.u.system);
+
+  cpuMuestra.pct = dt > 0 ? (dc / dt) * 100 : 0;
+  cpuMuestra.t = t;
+  cpuMuestra.u = u;
+}, 5000).unref();
+
+const mb = v => +(v / 1048576).toFixed(1);
+
+// Comparación de contraseña sin filtrar información por tiempo.
+function claveValida(dada) {
+  const esperada = CFG.infoPassword;
+
+  if (!esperada || typeof dada !== 'string') return false;
+
+  const a = crypto.createHash('sha256').update(dada).digest();
+  const b = crypto.createHash('sha256').update(esperada).digest();
+
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Límite de intentos fallidos por IP cada minuto (CFG.infoMaxIntentos).
+const intentosInfo = new Map(); // ip -> { n, desde }
+
+function ipDe(req) {
+  return (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+    .toString().split(',')[0].trim();
+}
+
+function bloqueadoInfo(ip) {
+  const r = intentosInfo.get(ip);
+
+  if (!r) return false;
+
+  if (Date.now() - r.desde > 60000) {
+    intentosInfo.delete(ip);
+    return false;
+  }
+
+  return r.n >= CFG.infoMaxIntentos;
+}
+
+function falloInfo(ip) {
+  const r = intentosInfo.get(ip);
+
+  if (!r || Date.now() - r.desde > 60000) {
+    intentosInfo.set(ip, { n: 1, desde: Date.now() });
+  } else {
+    r.n++;
+  }
+}
+
+const ESTADO_SALA = {
+  lobby: 'esperando',
+  playing: 'jugando',
+  ending: 'terminando'
+};
+
+function tiempo(seg) {
+  seg = Math.floor(seg);
+  const h = Math.floor(seg / 3600);
+  const m = Math.floor((seg % 3600) / 60);
+  const s = seg % 60;
+  return `${h}h ${m}m ${s}s`;
+}
+
+async function mapasInfo() {
+  const pares = [['correr', 'race'], ['pvp', 'pvp']];
+
+  const res = await Promise.all(pares.map(async ([clave, modo]) => {
+    try {
+      const lista = await getMapList(modo);
+      return [clave, { total: lista.length, lista }];
+    } catch (e) {
+      return [clave, { total: 0, lista: [], error: e.message }];
+    }
+  }));
+
+  return Object.fromEntries(res);
+}
+
+async function construirInfo() {
+  const ahora = Date.now();
+
+  const conteo = {
+    menu_principal: 0,
+    creando_nivel_offline: 0,
+    en_lobby: { correr: 0, invasion: 0, pvp: 0 },
+    en_partida: { correr: 0, invasion: 0, pvp: 0 }
+  };
+
+  const jugadores = [];
+
+  for (const p of players) {
+    let donde;
+
+    if (p.offline) {
+      conteo.creando_nivel_offline++;
+      donde = 'offline / crear nivel';
+    } else if (!p.room) {
+      conteo.menu_principal++;
+      donde = 'menú principal';
+    } else {
+      const r = p.room;
+      const rol = r.mode === 'pvp' ? 'pvp' : (p.invader ? 'invasion' : 'correr');
+      const enPartida = r.status === 'playing' || r.status === 'ending';
+
+      conteo[enPartida ? 'en_partida' : 'en_lobby'][rol]++;
+      donde = `${enPartida ? 'partida' : 'lobby'} de ${rol}`;
+    }
+
+    jugadores.push({
+      id: p.id,
+      nombre: p.nickname,
+      ubicacion: donde,
+      sala: p.room ? p.room.id : null,
+      vivo: p.room && p.room.status !== 'lobby' ? !p.dead : null
+    });
+  }
+
+  const salas = [];
+
+  for (const r of rooms) {
+    let corredores = 0;
+    let invasores = 0;
+
+    for (const m of r.members) {
+      if (m.invader) invasores++; else corredores++;
+    }
+
+    salas.push({
+      id: r.id,
+      modo: r.mode === 'pvp' ? 'pvp' : 'correr',
+      estado: ESTADO_SALA[r.status] || r.status,
+      mapa: r.map,
+      jugadores: r.mode === 'pvp' ? r.members.size : corredores,
+      invasores,
+      nombres: [...r.members].map(m => m.nickname + (m.invader ? ' (invasor)' : '')),
+      segundos_para_iniciar: r.lobbyDeadline
+        ? Math.max(0, Math.ceil((r.lobbyDeadline - ahora) / 1000))
+        : null,
+      segundos_de_partida: r.startedAt
+        ? Math.floor((ahora - r.startedAt) / 1000)
+        : null
+    });
+  }
+
+  const mem = process.memoryUsage();
+  const total = os.totalmem();
+  const libre = os.freemem();
+
+  return {
+    servidor: {
+      activo_desde: tiempo((ahora - iniciadoEn) / 1000),
+      puerto: CFG.port,
+      node: process.version
+    },
+    jugadores: {
+      conectados: players.size,
+      ...conteo,
+      lista: jugadores
+    },
+    salas: {
+      activas: salas.length,
+      lista: salas
+    },
+    mapas: await mapasInfo(),
+    recursos: {
+      cpu: {
+        servidor_pct: +cpuMuestra.pct.toFixed(1),
+        nota: '100% = un núcleo completo',
+        nucleos: os.cpus().length,
+        carga_sistema_1m: +os.loadavg()[0].toFixed(2)
+      },
+      ram: {
+        servidor_mb: mb(mem.rss),
+        heap_usado_mb: mb(mem.heapUsed),
+        sistema_total_mb: mb(total),
+        sistema_libre_mb: mb(libre),
+        sistema_usado_pct: +(((total - libre) / total) * 100).toFixed(1)
+      }
+    },
+    trafico: {
+      recibido_mb: mb(traffic.bytesIn),
+      enviado_mb: mb(traffic.bytesOut),
+      mensajes_recibidos: traffic.msgsIn,
+      mensajes_enviados: traffic.msgsOut
+    }
+  };
+}
+
 const server = http.createServer((req, res) => {
+  const ruta = (req.url || '').split('?')[0];
+
+  if (ruta === '/info') {
+    const ip = ipDe(req);
+    const json = { 'Content-Type': 'application/json; charset=utf-8' };
+
+    if (bloqueadoInfo(ip)) {
+      res.writeHead(429, json);
+      return res.end(JSON.stringify({ error: 'demasiados intentos, espera un minuto' }));
+    }
+
+    // La contraseña va en ?clave=... o en la cabecera x-info-clave.
+    let dada = req.headers['x-info-clave'];
+
+    if (typeof dada !== 'string') {
+      try {
+        dada = new URL(req.url, 'http://x').searchParams.get('clave') || '';
+      } catch {
+        dada = '';
+      }
+    }
+
+    if (!claveValida(dada)) {
+      falloInfo(ip);
+      res.writeHead(403, json);
+      return res.end(JSON.stringify({ error: 'acceso denegado' }));
+    }
+
+    construirInfo()
+      .then((d) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(d, null, 2));
+      })
+      .catch((e) => {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: e.message }));
+      });
+    return;
+  }
+
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, {
       'Content-Type': 'application/json'
