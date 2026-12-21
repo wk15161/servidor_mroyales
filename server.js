@@ -138,6 +138,11 @@ const MAP_ENDPOINTS = {
     chosen: 'mapa_elegido_pvp.php',
     fallback: process.env.FALLBACK_MAP_PVP || 'pvp-overworld1.json',
   },
+  hell: {
+    list: 'mapas_hell.php',
+    chosen: 'mapa_elegido_hell.php',
+    fallback: process.env.FALLBACK_MAP_RACE || 'hell-1.json',
+  },
   special: {
     list: 'mapas_especiales.php',
     chosen: 'mapa_elegido_especial.php',
@@ -600,6 +605,20 @@ class Room {
     return n;
   }
 
+  // Voto de inicio: se necesita MÁS de la mitad de los corredores de la sala.
+  votesReached() {
+    let total = 0;
+    let votes = 0;
+
+    for (const m of this.members) {
+      if (m.invader) continue;
+      total++;
+      if (m.votedStart) votes++;
+    }
+
+    return total >= CFG.minPlayersToStart && votes > total / 2;
+  }
+
   later(fn, ms) {
     const t = setTimeout(fn, ms);
     this.timers.push(t);
@@ -620,6 +639,7 @@ class Room {
     p.finished = false;
     p.dead = false;
     p.place = -1;
+    p.votedStart = false;
 
     // Estado de red limpio para esta sala.
     p.f = newFields();
@@ -691,6 +711,12 @@ class Room {
       this.lobbyDeadline = 0;
       this.mapPromise = null;
 
+      return;
+    }
+
+    // Mayoría de votos: iniciar ya, sin esperar la cuenta.
+    if (this.votesReached()) {
+      this.start();
       return;
     }
 
@@ -777,16 +803,20 @@ class Room {
       m.place = -1;
     }
 
+    // Hell usa el valor contrario de classicMode y nunca lleva modificadores.
+    const isHell = this.mode === 'hell';
+
     const msg = {
       type: 1,
       map,
-      classic: CFG.classicMode,
+      classic: isHell ? !CFG.classicMode : CFG.classicMode,
+      hell: isHell,
       lightning: false,
       mirror: false,
       gravity: false
     };
 
-    if (!isPvp && Math.random() < CFG.modifierChance) {
+    if (!isPvp && !isHell && Math.random() < CFG.modifierChance) {
       msg[pick(['lightning', 'mirror', 'gravity'])] = true;
     }
 
@@ -1279,7 +1309,9 @@ const handlers = {
     // Invasión = rol dentro de una sala de carrera, no un modo aparte.
     p.invader = m.invadeMode === true && m.pvpMode !== true;
 
-    const mode = m.pvpMode === true ? 'pvp' : 'race';
+    const mode = m.pvpMode === true
+      ? 'pvp'
+      : (m.hellMode === true && !p.invader ? 'hell' : 'race');
 
     const room = p.invader ? findInvadeRoom() : findRoom(mode);
 
@@ -1297,6 +1329,16 @@ const handlers = {
       if (room.startedAt) send(p.ws, { type: 9 });
     }
 
+    room.tryStart();
+  },
+
+  // Voto para iniciar (cuadrito del lobby).
+  23(p) {
+    const room = p.room;
+
+    if (!room || room.status !== 'lobby' || p.invader) return;
+
+    p.votedStart = true;
     room.tryStart();
   },
 
@@ -1559,7 +1601,7 @@ function tiempo(seg) {
 }
 
 async function mapasInfo() {
-  const pares = [['correr', 'race'], ['pvp', 'pvp']];
+  const pares = [['correr', 'race'], ['pvp', 'pvp'], ['hell', 'hell']];
 
   const res = await Promise.all(pares.map(async ([clave, modo]) => {
     try {
@@ -1579,8 +1621,8 @@ async function construirInfo() {
   const conteo = {
     menu_principal: 0,
     creando_nivel_offline: 0,
-    en_lobby: { correr: 0, invasion: 0, pvp: 0 },
-    en_partida: { correr: 0, invasion: 0, pvp: 0 }
+    en_lobby: { correr: 0, invasion: 0, pvp: 0, hell: 0 },
+    en_partida: { correr: 0, invasion: 0, pvp: 0, hell: 0 }
   };
 
   const jugadores = [];
@@ -1596,7 +1638,7 @@ async function construirInfo() {
       donde = 'menú principal';
     } else {
       const r = p.room;
-      const rol = r.mode === 'pvp' ? 'pvp' : (p.invader ? 'invasion' : 'correr');
+      const rol = r.mode !== 'race' ? r.mode : (p.invader ? 'invasion' : 'correr');
       const enPartida = r.status === 'playing' || r.status === 'ending';
 
       conteo[enPartida ? 'en_partida' : 'en_lobby'][rol]++;
@@ -1624,7 +1666,7 @@ async function construirInfo() {
 
     salas.push({
       id: r.id,
-      modo: r.mode === 'pvp' ? 'pvp' : 'correr',
+      modo: r.mode === 'race' ? 'correr' : r.mode,
       estado: ESTADO_SALA[r.status] || r.status,
       mapa: r.map,
       jugadores: r.mode === 'pvp' ? r.members.size : corredores,
@@ -1842,7 +1884,7 @@ function pushCounters() {
     if (r.status === 'lobby') {
       if (r.mode === 'pvp') {
         fight += r.members.size;
-      } else {
+      } else if (r.mode === 'race') {
         race += r.racers();
       }
     }
