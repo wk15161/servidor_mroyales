@@ -1878,15 +1878,16 @@ function scheduleCounters() {
 function pushCounters() {
   let race = 0;
   let fight = 0;
+  let hell = 0;
 
   for (const r of rooms) {
-    // Totales globales: únicamente jugadores que esperan en lobbies.
-    if (r.status === 'lobby') {
-      if (r.mode === 'pvp') {
-        fight += r.members.size;
-      } else if (r.mode === 'race') {
-        race += r.racers();
-      }
+    // Totales por modo: cuentan a quienes están en lobby Y en partida.
+    if (r.mode === 'pvp') {
+      fight += r.members.size;
+    } else if (r.mode === 'hell') {
+      hell += r.members.size;
+    } else {
+      race += r.racers();
     }
 
     // Vivos en partida (se calcula una vez por sala, no por jugador).
@@ -1925,7 +1926,7 @@ function pushCounters() {
       matchPlayerCount = r.aliveCount;
     }
 
-    const key = `${total}|${race}|${fight}|${lobbySize}|${matchPlayerCount}`;
+    const key = `${total}|${race}|${fight}|${hell}|${lobbySize}|${matchPlayerCount}`;
 
     if (
       key === p.lastCountersKey &&
@@ -1939,6 +1940,7 @@ function pushCounters() {
       totalPlayerCount: total,
       totalRacePlayerCount: race,
       totalFightPlayerCount: fight,
+      totalHellPlayerCount: hell,
       lobbySize,
       matchPlayerCount
     };
