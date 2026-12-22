@@ -75,7 +75,7 @@ const CFG = {
   // 0 = al instante. Se puede cambiar con ALL_DEAD_DELAY_MS.
   allDeadDelayMs: Number.isFinite(parseInt(process.env.ALL_DEAD_DELAY_MS, 10))
     ? Math.max(0, parseInt(process.env.ALL_DEAD_DELAY_MS, 10))
-    : 3000,
+    : 11000,
   classicMode: process.env.RUSH !== '1',
   modifierChance: 0.12,
   allowedOrigins: (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
